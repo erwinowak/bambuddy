@@ -24,11 +24,12 @@ Usage example::
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -121,10 +122,17 @@ class CloudSession:
         "Accept-Language": "en-US,en;q=0.9",
     }
 
-    def __init__(self, config: CloudConfig | None = None):
+    def __init__(
+        self,
+        config: CloudConfig | None = None,
+        *,
+        on_token_refreshed: Callable[["TokenBundle"], None] | None = None,
+    ):
         self._cfg = config or CloudConfig()
         self._http: httpx.AsyncClient | None = None
         self._tokens: TokenBundle | None = None
+        self._on_token_refreshed = on_token_refreshed
+        self._refresh_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------------
     # Context manager
@@ -135,6 +143,7 @@ class CloudSession:
         return self
 
     async def __aexit__(self, *_: Any) -> None:
+        self._stop_refresh_task()
         if self._http:
             await self._http.aclose()
             self._http = None
@@ -180,6 +189,75 @@ class CloudSession:
             refresh_token=data.get("refreshToken"),
             expires_at=datetime.now(timezone.utc) + timedelta(days=self._cfg.token_lifetime_days),
         )
+        if self._on_token_refreshed:
+            try:
+                self._on_token_refreshed(self._tokens)
+            except Exception as exc:
+                logger.warning("on_token_refreshed callback raised: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Auto-refresh background task
+    # ------------------------------------------------------------------
+
+    def start_auto_refresh(self, *, refresh_days_before_expiry: int = 3) -> None:
+        """
+        Start a background task that proactively refreshes the token before it
+        expires.
+
+        The task wakes up once per day, checks how many days remain until
+        expiry, and re-authenticates ``refresh_days_before_expiry`` days early.
+        This requires that a ``refresh_token`` was returned at login time.
+
+        Call this after a successful :meth:`authenticate` or
+        :meth:`restore_token`.  The task is automatically cancelled in
+        :meth:`__aexit__`.
+
+        Parameters
+        ----------
+        refresh_days_before_expiry : int
+            Refresh the token this many days before it expires.
+        """
+        self._stop_refresh_task()
+        self._refresh_task = asyncio.create_task(
+            self._auto_refresh_loop(refresh_days_before_expiry),
+            name="layerly-bambu-token-refresh",
+        )
+
+    def _stop_refresh_task(self) -> None:
+        if self._refresh_task and not self._refresh_task.done():
+            self._refresh_task.cancel()
+        self._refresh_task = None
+
+    async def _auto_refresh_loop(self, days_before: int) -> None:
+        """Background loop that refreshes the access token before it expires."""
+        while True:
+            await asyncio.sleep(86_400)   # check once per day
+            if not self._tokens:
+                continue
+            remaining = self._tokens.expires_at - datetime.now(timezone.utc)
+            if remaining.days <= days_before:
+                logger.info("Token expires in %d days — refreshing", remaining.days)
+                await self._do_refresh()
+
+    async def _do_refresh(self) -> None:
+        """Attempt to exchange the refresh token for a new access token."""
+        if not self._tokens or not self._tokens.refresh_token:
+            logger.warning("No refresh token available — cannot auto-refresh")
+            return
+        assert self._http
+        try:
+            resp = await self._http.post(
+                f"{self._cfg.base_url}/v1/user-service/user/refreshtoken",
+                headers={"Content-Type": "application/json", "User-Agent": "LayerlyBambu/1.0"},
+                json={"refreshToken": self._tokens.refresh_token},
+            )
+            if resp.status_code == 200:
+                self._store_tokens(resp.json())
+                logger.info("Token refreshed successfully")
+            else:
+                logger.warning("Token refresh failed (HTTP %d)", resp.status_code)
+        except Exception as exc:
+            logger.error("Token refresh error: %s", exc)
 
     # ------------------------------------------------------------------
     # Authentication

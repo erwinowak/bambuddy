@@ -5,64 +5,60 @@ Bambu Lab printer integration SDK for layerly.cloud.
 
 This package provides a clean, asyncio-first Python interface for:
 
-  - Authenticating with the Bambu Lab Cloud REST API
+  - Authenticating with the Bambu Lab Cloud REST API (+ token auto-refresh)
   - Discovering printers on the local network via SSDP
-  - Connecting to printers via encrypted MQTT
+  - Connecting to printers via encrypted MQTT with active heartbeat
   - Decoding printer telemetry into typed dataclasses
   - Building and sending printer commands
   - Uploading print files via FTPS
+  - Tracking print sessions from start to finish
+  - Dispatching events to layerly.cloud with queue / retry / sampling
+  - Managing a fleet of printers via PrinterManager
+  - Building RTSP / MJPEG camera stream URLs
 
-Quick start
------------
-Cloud authentication::
+Minimal production setup
+------------------------
+::
 
-    from layerly_bambu import CloudSession, BambuRegion, CloudConfig
-
-    async with CloudSession(CloudConfig(region=BambuRegion.GLOBAL)) as session:
-        result = await session.authenticate("you@example.com", "password")
-        if result.needs_second_factor:
-            # handle TOTP or email verification
-            ...
-        devices = await session.list_devices()
-
-Local printer connection::
-
-    from layerly_bambu import PrinterConnection, LayerlyBambuConfig
+    from layerly_bambu import PrinterManager, LayerlyBambuConfig, LayerlyCloudConfig
 
     cfg = LayerlyBambuConfig()
-    conn = PrinterConnection("192.168.1.50", "01S00C000000000", "abc123", config=cfg.mqtt)
-    await conn.start()
+    cfg.layerly.api_key = "lyr_..."
+    cfg.layerly.base_url = "https://layerly.cloud"
 
-Network discovery::
-
-    from layerly_bambu import Scanner
-
-    printers = await Scanner().scan()
-    for p in printers:
-        print(p.serial, p.ip, p.model)
-
-Sending commands::
-
-    from layerly_bambu import commands
-
-    await conn.send_command(commands.pause_print())
-    await conn.send_command(commands.set_chamber_light(on=True))
-    await conn.send_command(commands.set_speed(3))  # Sport
-
-File upload::
-
-    from pathlib import Path
-    from layerly_bambu import FileTransfer
-
-    transfer = FileTransfer("192.168.1.50", "abc123")
-    remote = await transfer.upload(Path("model.3mf"))
+    async with PrinterManager(cfg) as mgr:
+        await mgr.add_printer("192.168.1.50", "01S00C000000000", "access_code")
+        # Events are automatically dispatched to layerly.cloud
 """
 
+# --- Config ---
+from .config import (
+    BambuRegion,
+    CloudConfig,
+    DiscoveryConfig,
+    FtpConfig,
+    HeartbeatConfig,
+    LayerlyBambuConfig,
+    LayerlyCloudConfig,
+    MqttConfig,
+)
+
+# --- Cloud ---
 from .cloud import AuthResult, BoundDevice, CloudSession, SlicerPreset, TokenBundle
+
+# --- Connection ---
+from .connection import PrinterConnection, RawMessage
+
+# --- Discovery ---
+from .discovery import FoundPrinter, Scanner
+
+# --- Commands (re-exported as module for dot-access: commands.pause_print()) ---
+from . import commands
 from .commands import (
     load_filament,
     pause_print,
     push_k_profile,
+    request_firmware_info,
     request_full_status,
     request_k_profiles,
     resume_print,
@@ -79,26 +75,8 @@ from .commands import (
     stop_print,
     unload_filament,
 )
-from .config import (
-    BambuRegion,
-    CloudConfig,
-    DiscoveryConfig,
-    FtpConfig,
-    LayerlyBambuConfig,
-    MqttConfig,
-)
-from .connection import PrinterConnection, RawMessage
-from .discovery import FoundPrinter, Scanner
-from .exceptions import (
-    AuthenticationError,
-    CloudApiError,
-    CommandError,
-    ConnectionError,
-    DiscoveryError,
-    LayerlyBambuError,
-    TransferError,
-    VerificationRequired,
-)
+
+# --- Printer state ---
 from .printer import (
     AirductMode,
     AmsUnit,
@@ -115,16 +93,45 @@ from .printer import (
     TemperatureReading,
     stage_label,
 )
+
+# --- Transfer ---
 from .transfer import FileTransfer
 
-__version__ = "1.0.0"
+# --- Session tracking ---
+from .session import PauseInterval, PrintSession, SessionTracker, TemperatureStats
+
+# --- Webhook dispatcher ---
+from .webhook import DispatchStats, EventKind, WebhookDispatcher
+
+# --- Fleet manager ---
+from .manager import PrinterManager
+
+# --- Camera ---
+from .camera import CameraStream
+
+# --- Exceptions ---
+from .exceptions import (
+    AuthenticationError,
+    CloudApiError,
+    CommandError,
+    ConnectionError,
+    DiscoveryError,
+    LayerlyBambuError,
+    TransferError,
+    VerificationRequired,
+)
+
+__version__ = "1.1.0"
+
 __all__ = [
     # Config
     "BambuRegion",
     "CloudConfig",
     "DiscoveryConfig",
     "FtpConfig",
+    "HeartbeatConfig",
     "LayerlyBambuConfig",
+    "LayerlyCloudConfig",
     "MqttConfig",
     # Cloud
     "AuthResult",
@@ -139,9 +146,11 @@ __all__ = [
     "FoundPrinter",
     "Scanner",
     # Commands
+    "commands",
     "load_filament",
     "pause_print",
     "push_k_profile",
+    "request_firmware_info",
     "request_full_status",
     "request_k_profiles",
     "resume_print",
@@ -174,6 +183,19 @@ __all__ = [
     "stage_label",
     # Transfer
     "FileTransfer",
+    # Session tracking
+    "PauseInterval",
+    "PrintSession",
+    "SessionTracker",
+    "TemperatureStats",
+    # Webhook
+    "DispatchStats",
+    "EventKind",
+    "WebhookDispatcher",
+    # Fleet
+    "PrinterManager",
+    # Camera
+    "CameraStream",
     # Exceptions
     "LayerlyBambuError",
     "AuthenticationError",

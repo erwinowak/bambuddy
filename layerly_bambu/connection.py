@@ -50,7 +50,7 @@ from typing import Callable, Awaitable
 
 import paho.mqtt.client as mqtt
 
-from .config import MqttConfig
+from .config import HeartbeatConfig, MqttConfig
 from .exceptions import ConnectionError as BambuConnectionError
 from .printer import (
     AirductMode,
@@ -119,6 +119,9 @@ class PrinterConnection:
         20-character LAN access code shown in the printer's network settings.
     config : MqttConfig | None
         MQTT configuration.  Defaults are used when ``None``.
+    heartbeat : HeartbeatConfig | None
+        Heartbeat / stale-connection config.  When ``None`` heartbeats are
+        disabled.
     on_state : StateCallback | None
         Async or sync callable invoked whenever the printer snapshot changes.
     on_print_start : StateCallback | None
@@ -136,6 +139,7 @@ class PrinterConnection:
         access_code: str,
         *,
         config: MqttConfig | None = None,
+        heartbeat: HeartbeatConfig | None = None,
         on_state: StateCallback | None = None,
         on_print_start: StateCallback | None = None,
         on_print_end: StateCallback | None = None,
@@ -144,6 +148,7 @@ class PrinterConnection:
         self._serial = serial
         self._access_code = access_code
         self._cfg = config or MqttConfig()
+        self._hb = heartbeat
 
         self._on_state = on_state
         self._on_print_start = on_print_start
@@ -154,6 +159,7 @@ class PrinterConnection:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._reconnect_count = 0
         self._last_rx_time = 0.0
+        self._stale_monitor_task: asyncio.Task | None = None
 
         self._prev_gcode_state: str | None = None
         self._saw_running = False          # guard for duplicate print-start events
@@ -187,17 +193,62 @@ class PrinterConnection:
     async def start(self) -> None:
         """Connect to the printer and begin receiving telemetry."""
         self._loop = asyncio.get_running_loop()
+        self._last_rx_time = time.monotonic()
         self._client = self._build_client()
         self._client.connect_async(self._ip, self._cfg.port, self._cfg.keepalive)
         self._client.loop_start()
 
+        if self._hb and self._hb.enabled:
+            self._stale_monitor_task = asyncio.create_task(
+                self._stale_monitor(),
+                name=f"stale-monitor-{self._serial}",
+            )
+
     async def stop(self) -> None:
         """Disconnect and clean up."""
+        if self._stale_monitor_task:
+            self._stale_monitor_task.cancel()
+            try:
+                await self._stale_monitor_task
+            except asyncio.CancelledError:
+                pass
+            self._stale_monitor_task = None
         if self._client:
             self._client.loop_stop()
             self._client.disconnect()
             self._client = None
         self._snapshot = PrinterSnapshot(online=False)
+
+    # ------------------------------------------------------------------
+    # Stale-connection monitor
+    # ------------------------------------------------------------------
+
+    async def _stale_monitor(self) -> None:
+        """
+        Runs as a background task while connected.
+
+        Checks ``_last_rx_time`` every ``heartbeat.interval`` seconds.
+        If no message has been received for ``heartbeat.stale_after`` seconds,
+        the connection is considered dead and a reconnect is forced.
+        """
+        assert self._hb
+        while True:
+            await asyncio.sleep(self._hb.interval)
+            if not self._client:
+                break
+            age = time.monotonic() - self._last_rx_time
+            if age > self._hb.stale_after and self._snapshot.online:
+                logger.warning(
+                    "No message from %s for %.0fs (threshold %.0fs) — forcing reconnect",
+                    self._serial, age, self._hb.stale_after,
+                )
+                self._snapshot = PrinterSnapshot(online=False)
+                self._fire(self._on_state, self._snapshot)
+                try:
+                    self._client.reconnect()
+                    self._last_rx_time = time.monotonic()
+                except Exception as exc:
+                    logger.error("Force-reconnect failed for %s: %s", self._serial, exc)
 
     async def send_command(self, payload: dict) -> None:
         """

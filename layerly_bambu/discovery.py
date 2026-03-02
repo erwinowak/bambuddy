@@ -92,7 +92,9 @@ _MSEARCH_TEMPLATE = (
 )
 
 _HEADER_RE = re.compile(r"^([\w\-\.]+):\s*(.+)$", re.IGNORECASE | re.MULTILINE)
-_SERIAL_RE = re.compile(r"uuid:[^:]+::urn:[^:]+:([A-Z0-9]{15,})", re.IGNORECASE)
+# Bambu serials appear as the last token after the final '::' in the USN.
+# Format: uuid:<id>::urn:bambulab-com:device:3dprinter:1::<SERIAL>
+_SERIAL_RE = re.compile(r"::([A-Z0-9]{15,})\s*$", re.IGNORECASE | re.MULTILINE)
 
 
 def _parse_headers(raw: str) -> dict[str, str]:
